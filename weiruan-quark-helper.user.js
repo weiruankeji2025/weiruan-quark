@@ -14,8 +14,8 @@
 // @grant        GM_addStyle
 // @grant        unsafeWindow
 // @run-at       document-end
-// @connect      drive.quark.cn
-// @homepage     https://github.com/weiruankeji2025/weiruan-quark
+// @connect      *
+// @homepage     https://github.com/xlongfeng/weiruan-quark
 // ==/UserScript==
 
 (function() {
@@ -36,6 +36,10 @@
         HISTORY_MAX: 100,
         FOLDER_MAX_DEPTH: 5, // 文件夹递归最大深度
         FOLDER_MAX_FILES: 500, // 文件夹最大文件数
+        // aria2 RPC 服务器地址 (可在设置中修改)
+        ARIA2_RPC_ADDRESS: GM_getValue('weiruan_aria2_rpc_address', 'http://localhost:6800/jsonrpc'),
+        // aria2 RPC 密钥 (对应 aria2 --rpc-secret 参数，可在设置中修改)
+        ARIA2_RPC_SECRET_TOKEN: GM_getValue('weiruan_aria2_rpc_secret_token', ''),
         SHORTCUTS: {
             DOWNLOAD: 'ctrl+d',
             CLOSE: 'Escape'
@@ -107,7 +111,17 @@
             expandingFolders: '正在展开文件夹',
             folderTooDeep: '文件夹层级过深，已跳过部分内容',
             folderTooMany: '文件数量过多，已达到上限',
-            includeFolders: '包含文件夹'
+            includeFolders: '包含文件夹',
+            aria2Rpc: 'aria2 RPC',
+            aria2RpcPush: '推送到 aria2',
+            aria2RpcSending: '正在推送到 aria2...',
+            aria2RpcSent: '已推送到 aria2',
+            aria2RpcPartial: '个任务已推送到 aria2',
+            aria2RpcAllFailed: '推送到 aria2 全部失败，请检查 RPC 地址与密钥',
+            aria2RpcError: '推送到 aria2 失败',
+            aria2RpcAddress: 'Aria2 RPC 地址',
+            aria2RpcSecretToken: 'Aria2 RPC 密钥',
+            aria2RpcSecretTokenPlaceholder: '留空表示无密钥'
         },
         en: {
             title: 'Weiruan Quark Helper',
@@ -172,7 +186,17 @@
             expandingFolders: 'Expanding folders',
             folderTooDeep: 'Folder too deep, some content skipped',
             folderTooMany: 'Too many files, limit reached',
-            includeFolders: 'Include Folders'
+            includeFolders: 'Include Folders',
+            aria2Rpc: 'aria2 RPC',
+            aria2RpcPush: 'Push to aria2',
+            aria2RpcSending: 'Pushing to aria2...',
+            aria2RpcSent: 'Pushed to aria2',
+            aria2RpcPartial: 'tasks pushed to aria2',
+            aria2RpcAllFailed: 'All pushes to aria2 failed, check RPC address/secret token',
+            aria2RpcError: 'Failed to push to aria2',
+            aria2RpcAddress: 'Aria2 RPC Address',
+            aria2RpcSecretToken: 'Aria2 RPC Secret Token',
+            aria2RpcSecretTokenPlaceholder: 'Leave empty for no secret token'
         }
     };
 
@@ -195,6 +219,18 @@
             this.theme = theme;
             GM_setValue('weiruan_theme', theme);
             UI.applyTheme();
+        },
+
+        setAria2RpcAddress(url) {
+            const value = (url || '').trim() || 'http://localhost:6800/jsonrpc';
+            CONFIG.ARIA2_RPC_ADDRESS = value;
+            GM_setValue('weiruan_aria2_rpc_address', value);
+        },
+
+        setAria2RpcSecretToken(secret) {
+            const value = secret || '';
+            CONFIG.ARIA2_RPC_SECRET_TOKEN = value;
+            GM_setValue('weiruan_aria2_rpc_secret_token', value);
         },
 
         isDark() {
@@ -563,6 +599,64 @@
                 const dirCmd = f.folderPath ? `mkdir -p "${f.folderPath}" && ` : '';
                 return `${dirCmd}curl -L -C - "${f.download_url}" -o "${outputPath}" -A "${ua}" -b "${document.cookie}"`;
             }).join('\n\n');
+        },
+
+        // 通过 aria2 JSON-RPC 接口推送单个下载任务 (aria2.addUri)
+        aria2RpcAddUri: (file) => {
+            return new Promise((resolve, reject) => {
+                const outputPath = file.fullPath || file.file_name;
+                const body = JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: "weiruan-quark",
+                    method: "aria2.addUri",
+                    params: [
+                        `token:${CONFIG.ARIA2_RPC_SECRET_TOKEN}`,
+                        [file.download_url],
+                        {
+                            out: outputPath,
+                            header: [`Cookie: ${document.cookie}`],
+                            "user-agent": CONFIG.UA
+                        }
+                    ]
+                });
+
+                GM_xmlhttpRequest({
+                    method: "POST",
+                    url: CONFIG.ARIA2_RPC_ADDRESS,
+                    headers: { "Content-Type": "application/json" },
+                    data: body,
+                    onload: (res) => {
+                        try {
+                            const json = JSON.parse(res.responseText);
+                            if (res.status >= 200 && res.status < 300 && json && !json.error) {
+                                resolve(json.result);
+                            } else {
+                                reject(json?.error?.message || res.statusText || 'RPC error');
+                            }
+                        } catch (e) {
+                            reject('Invalid RPC response');
+                        }
+                    },
+                    onerror: () => reject('Network error'),
+                    ontimeout: () => reject('Timeout')
+                });
+            });
+        },
+
+        // 批量推送多个下载任务到 aria2，返回 { success, failed }
+        aria2RpcAddUriBatch: async (files) => {
+            let success = 0;
+            let failed = 0;
+            for (const f of files) {
+                try {
+                    await Utils.aria2RpcAddUri(f);
+                    success++;
+                } catch (e) {
+                    failed++;
+                    Utils.log('aria2 RPC push failed:', f.file_name, e);
+                }
+            }
+            return { success, failed };
         },
 
         toast: (msg, type = 'success') => {
@@ -1529,6 +1623,11 @@
                     color: white;
                 }
 
+                .weiruan-file-btn.aria2rpc {
+                    background: linear-gradient(135deg, #56ab2f 0%, #a8e063 100%);
+                    color: white;
+                }
+
                 .weiruan-file-btn:hover {
                     transform: scale(1.05);
                 }
@@ -2173,6 +2272,7 @@
                         <a href="${safeUrl}" target="_blank" class="weiruan-file-btn idm">⬇️ IDM</a>
                         <button class="weiruan-file-btn curl" data-index="${index}">📋 cURL</button>
                         <button class="weiruan-file-btn aria2" data-index="${index}">🚀 aria2</button>
+                        <button class="weiruan-file-btn aria2rpc" data-index="${index}">🚀 ${L.aria2Rpc}</button>
                     </div>
                 </div>`;
             }).join('');
@@ -2224,6 +2324,7 @@
                             <button class="weiruan-action-btn primary" id="weiruan-copy-all">📦 ${L.copyAll}</button>
                             <button class="weiruan-action-btn success" id="weiruan-copy-aria2">🚀 ${L.copyAria2}</button>
                             <button class="weiruan-action-btn secondary" id="weiruan-copy-curl">📋 ${L.copyCurl}</button>
+                            <button class="weiruan-action-btn success" id="weiruan-push-aria2-rpc">🚀 ${L.aria2RpcPush}</button>
                         </div>
                     </div>
                     <div class="weiruan-modal-body" id="weiruan-file-list">
@@ -2262,12 +2363,20 @@
                             <span class="weiruan-settings-label">⌨️ 快捷键</span>
                             <span style="color:var(--weiruan-text-secondary);font-size:13px;">Ctrl+D 下载 / Esc 关闭</span>
                         </div>
+                        <div class="weiruan-settings-item">
+                            <span class="weiruan-settings-label">🚀 ${L.aria2RpcAddress}</span>
+                            <input type="text" class="weiruan-select" id="weiruan-aria2-rpc-address" style="width:220px;" value="${CONFIG.ARIA2_RPC_ADDRESS}" placeholder="http://localhost:6800/jsonrpc">
+                        </div>
+                        <div class="weiruan-settings-item">
+                            <span class="weiruan-settings-label">🔑 ${L.aria2RpcSecretToken}</span>
+                            <input type="text" class="weiruan-select" id="weiruan-aria2-rpc-secret-token" style="width:220px;" value="${CONFIG.ARIA2_RPC_SECRET_TOKEN}" placeholder="${L.aria2RpcSecretTokenPlaceholder}">
+                        </div>
                     </div>
                 </div>
 
                 <div class="weiruan-footer">
                     ${L.title} v${CONFIG.VERSION} ·
-                    <a href="https://github.com/weiruankeji2025/weiruan-quark" target="_blank">GitHub</a>
+                    <a href="https://github.com/xlongfeng/weiruan-quark" target="_blank">GitHub</a>
                 </div>
             </div>`;
 
@@ -2308,6 +2417,25 @@
                 Utils.toast(`✅ cURL ${L.copied}`);
             });
 
+            // 推送到 aria2 RPC (批量)
+            document.getElementById('weiruan-push-aria2-rpc')?.addEventListener('click', async (e) => {
+                const btn = e.target;
+                btn.disabled = true;
+                Utils.toast(`⏳ ${L.aria2RpcSending}`, 'info');
+                try {
+                    const { success, failed } = await Utils.aria2RpcAddUriBatch(data);
+                    if (success > 0 && failed === 0) {
+                        Utils.toast(`✅ ${success} ${L.aria2RpcPartial}`);
+                    } else if (success > 0 && failed > 0) {
+                        Utils.toast(`⚠️ ${success}/${data.length} ${L.aria2RpcPartial}`, 'info');
+                    } else {
+                        Utils.toast(`❌ ${L.aria2RpcAllFailed}`, 'error');
+                    }
+                } finally {
+                    btn.disabled = false;
+                }
+            });
+
             // 单文件复制
             modal.querySelectorAll('.weiruan-file-btn.curl').forEach(btn => {
                 btn.addEventListener('click', (e) => {
@@ -2326,6 +2454,25 @@
                     const aria2 = `aria2c -c -x 16 -s 16 "${f.download_url}" -o "${f.file_name}" -U "${CONFIG.UA}" --header="Cookie: ${document.cookie}"`;
                     GM_setClipboard(aria2);
                     Utils.toast(`✅ aria2 ${L.copied}`);
+                });
+            });
+
+            // 单文件推送到 aria2 RPC
+            modal.querySelectorAll('.weiruan-file-btn.aria2rpc').forEach(btn => {
+                btn.addEventListener('click', async (e) => {
+                    const index = parseInt(e.target.getAttribute('data-index'));
+                    const f = data[index];
+                    e.target.disabled = true;
+                    Utils.toast(`⏳ ${L.aria2RpcSending}`, 'info');
+                    try {
+                        await Utils.aria2RpcAddUri(f);
+                        Utils.toast(`✅ ${L.aria2RpcSent}`);
+                    } catch (err) {
+                        Utils.log('aria2 RPC push failed:', f.file_name, err);
+                        Utils.toast(`❌ ${L.aria2RpcError}: ${err}`, 'error');
+                    } finally {
+                        e.target.disabled = false;
+                    }
                 });
             });
 
@@ -2359,6 +2506,14 @@
             document.getElementById('weiruan-lang-select')?.addEventListener('change', (e) => {
                 State.setLang(e.target.value);
                 Utils.toast('语言已更改，刷新页面后生效');
+            });
+
+            document.getElementById('weiruan-aria2-rpc-address')?.addEventListener('change', (e) => {
+                State.setAria2RpcAddress(e.target.value);
+            });
+
+            document.getElementById('weiruan-aria2-rpc-secret-token')?.addEventListener('change', (e) => {
+                State.setAria2RpcSecretToken(e.target.value);
             });
 
             // 点击遮罩关闭
