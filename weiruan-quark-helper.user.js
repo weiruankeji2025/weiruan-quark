@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         威软夸克助手
 // @namespace    Weiruan-Quark-Helper
-// @version      1.0.9
+// @version      1.1.0
 // @description  夸克网盘增强下载助手。支持批量下载、直链导出、aria2/IDM/cURL、下载历史、文件过滤、深色模式、快捷键操作。
 // @author       威软科技
 // @license      MIT
@@ -31,7 +31,7 @@
         FOLDER_LIST_API: "https://drive.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=",
         UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
         DEPTH: 25,
-        VERSION: "1.0.9",
+        VERSION: "1.1.0",
         DEBUG: false, // 调试模式
         HISTORY_MAX: 100,
         FOLDER_MAX_DEPTH: 5, // 文件夹递归最大深度
@@ -370,7 +370,7 @@
             return null;
         },
 
-        post: (url, data) => {
+        post: (url, data, retry = 1) => {
             return new Promise((resolve, reject) => {
                 GM_xmlhttpRequest({
                     method: "POST",
@@ -383,11 +383,26 @@
                     data: JSON.stringify(data),
                     responseType: 'json',
                     withCredentials: true,
+                    timeout: 15000,
                     onload: res => {
-                        if (res.status === 200) {
+                        if (res.status === 200 && res.response) {
                             resolve(res.response);
+                        } else if (retry > 0 && (res.status === 429 || res.status >= 500)) {
+                            setTimeout(() => Utils.post(url, data, retry - 1).then(resolve, reject), 1000);
                         } else {
-                            reject(res);
+                            const e = new Error('HTTP ' + res.status);
+                            e.status = res.status;
+                            e.response = res.response;
+                            reject(e);
+                        }
+                    },
+                    ontimeout: () => {
+                        if (retry > 0) {
+                            Utils.post(url, data, retry - 1).then(resolve, reject);
+                        } else {
+                            const e = new Error('timeout');
+                            e.status = 0;
+                            reject(e);
                         }
                     },
                     onerror: err => reject(err)
@@ -396,7 +411,7 @@
         },
 
         // GET 请求
-        get: (url) => {
+        get: (url, retry = 1) => {
             return new Promise((resolve, reject) => {
                 GM_xmlhttpRequest({
                     method: "GET",
@@ -407,11 +422,26 @@
                     },
                     responseType: 'json',
                     withCredentials: true,
+                    timeout: 15000,
                     onload: res => {
-                        if (res.status === 200) {
+                        if (res.status === 200 && res.response) {
                             resolve(res.response);
+                        } else if (retry > 0 && (res.status === 429 || res.status >= 500)) {
+                            setTimeout(() => Utils.get(url, retry - 1).then(resolve, reject), 1000);
                         } else {
-                            reject(res);
+                            const e = new Error('HTTP ' + res.status);
+                            e.status = res.status;
+                            e.response = res.response;
+                            reject(e);
+                        }
+                    },
+                    ontimeout: () => {
+                        if (retry > 0) {
+                            Utils.get(url, retry - 1).then(resolve, reject);
+                        } else {
+                            const e = new Error('timeout');
+                            e.status = 0;
+                            reject(e);
                         }
                     },
                     onerror: err => reject(err)
@@ -1148,7 +1178,17 @@
                 }
             } catch(e) {
                 console.error('[威软夸克助手]', e);
-                Utils.toast(L.networkError, 'error');
+                if (e && (e.status === 401 || e.status === 403)) {
+                    Utils.toast('登录状态可能已失效或被限流，请刷新页面重新登录后再试', 'error');
+                } else if (e && e.status === 429) {
+                    Utils.toast('请求过于频繁被限流，请稍等一分钟再试', 'error');
+                } else if (e && e.status) {
+                    Utils.toast(`请求失败（HTTP ${e.status}），请稍后重试`, 'error');
+                } else if (e && e.message === 'timeout') {
+                    Utils.toast('请求超时，请检查网络后重试', 'error');
+                } else {
+                    Utils.toast(L.networkError, 'error');
+                }
             } finally {
                 if (btn) {
                     btn.innerHTML = `<span class="weiruan-icon">⚡</span> ${L.downloadHelper}`;
