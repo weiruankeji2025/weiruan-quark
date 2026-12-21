@@ -19,6 +19,8 @@
 - **文件夹下载** - 选中文件夹，自动递归获取内部所有文件（最大 5 层、单次 500 个）
 - **批量导出** - 一键复制全部下载链接，保留文件夹目录结构
 - **多工具支持** - aria2、cURL、IDM 等多种下载方式
+- **Aria2/AriaNg 一键推送（v1.2.0）** - 配置 RPC 地址/密钥后，单文件或整批直推 aria2，自动带文件名、UA、Cookie、Referer 和分片参数，任务直接出现在 AriaNg 里
+- **批量导出 TXT（v1.2.0）** - 多选文件一键导出直链 txt（带文件名注释），也可导出 aria2 输入文件 `aria2c -i` 直接用
 - **文件过滤** - 按视频/音频/图片/文档/压缩包快速筛选
 - **下载历史 + 星际历史图** - 自动记录并可视化展示下载历史
 - **深色模式 / 双语界面 / 快捷键** - `Ctrl+D` 快速下载，`Esc` 关闭弹窗
@@ -47,16 +49,28 @@
 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch
 ```
 
-### aria2 / AriaNg
+### aria2 / AriaNg 一键推送（v1.2.0，推荐）
 
-脚本导出的是 aria2 命令，粘贴到终端即可多线程下载：
+1. 先启动 aria2 并开启 RPC（AriaNg 用户确认它背后的 aria2 在运行即可）：
+   ```bash
+   aria2c --enable-rpc --rpc-listen-port=6800 --rpc-allow-origin-all
+   # 设了密钥就加：--rpc-secret=你的密钥
+   ```
+2. 解析出直链后打开弹窗「⚙️ 设置」，填 RPC 地址（默认 `http://127.0.0.1:6800/jsonrpc`）、密钥（没设留空）、下载目录（可留空）和分片数，点「保存」再「测试连接」。
+3. 回到文件列表点「📡 推送到 Aria2」整批推送，或每个文件右侧「📡 推送」单推。推送时自动带文件名（保留文件夹子目录）、UA、Cookie、Referer 与 `split` / `max-connection-per-server` 分片参数。
+4. 配置只存在本机油猴存储里，不上传任何服务器。连不上时脚本会明确提示是地址、密钥还是 aria2 没启动的问题。
+
+### aria2 命令 / 输入文件
+
+不想开 RPC 也可以用命令方式，粘贴到终端即可多线程下载：
 
 ```bash
 aria2c -c -x 16 -s 16 "下载链接" -o "文件名" -U "UA" --header="Cookie: xxx"
 ```
 
 - `-c` 断点续传，`-x 16` 每服务器最大连接数，`-s 16` 分片数
-- **用 AriaNg 图形界面**：在 AriaNg 里新建任务，把脚本复制的「直链」粘贴进去，并在任务选项里把 User-Agent 设为上面那串、Header 里加上 `Cookie: 你的Cookie`（脚本导出的 aria2 命令里带了现成的 UA 和 Cookie，照抄即可）。AriaNg 本身只是 aria2 的前端，速度和命令行一致。
+- **用 AriaNg 图形界面**：优先用上面的 RPC 一键推送，任务会直接出现在 AriaNg 里。手动方式：在 AriaNg 里新建任务，把脚本复制的「直链」粘贴进去，并在任务选项里把 User-Agent 设为上面那串、Header 里加上 `Cookie: 你的Cookie`。AriaNg 本身只是 aria2 的前端，速度和命令行一致。
+- **批量导出**：弹窗里「📄 导出 TXT」下载带文件名注释的直链清单；「🧾 aria2 输入文件」导出后运行 `aria2c -i weiruan-quark-aria2.txt` 即可整批下载。
 
 ## 常见问题
 
@@ -81,6 +95,11 @@ A: 下载工具没配 UA 或 Cookie 过期。按上方配置 UA，并重新解�
 A: 文件较多时先滚动页面加载完再勾选；文件夹递归上限 5 层、单次 500 个文件。
 
 ## 更新日志
+
+### v1.2.0
+- 新增 Aria2/AriaNg RPC 一键推送：设置页配置 RPC 地址/密钥/下载目录/分片，单文件或整批推送，自动带文件名、UA、Cookie、Referer，连接失败/密钥错误有明确提示
+- 新增批量导出 TXT（带文件名注释的直链清单）和 aria2 输入文件导出
+- 分片参数可调（split 最高 32、max-connection-per-server 最高 16，为 aria2 上限），弹窗内加限速说明：速度上限由夸克服务器账号策略决定，不承诺突破限速
 
 ### v1.1.0
 - 请求失败提示细化：区分登录失效/限流/超时/服务器错误，不再统一误报「网络请求失败」

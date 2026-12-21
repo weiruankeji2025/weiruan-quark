@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         威软夸克助手
 // @namespace    Weiruan-Quark-Helper
-// @version      1.1.0
-// @description  夸克网盘增强下载助手。支持批量下载、直链导出、aria2/IDM/cURL、下载历史、文件过滤、深色模式、快捷键操作。
+// @version      1.2.0
+// @description  夸克网盘增强下载助手。支持批量下载、直链批量导出TXT、Aria2/AriaNg RPC一键推送、IDM/cURL、下载历史、文件过滤、深色模式、快捷键操作。
 // @author       威软科技
 // @license      MIT
 // @icon         https://pan.quark.cn/favicon.ico
@@ -15,6 +15,9 @@
 // @grant        unsafeWindow
 // @run-at       document-end
 // @connect      drive.quark.cn
+// @connect      127.0.0.1
+// @connect      localhost
+// @connect      *
 // @homepage     https://github.com/weiruankeji2025/weiruan-quark
 // ==/UserScript==
 
@@ -31,7 +34,7 @@
         FOLDER_LIST_API: "https://drive.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=",
         UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
         DEPTH: 25,
-        VERSION: "1.1.0",
+        VERSION: "1.2.0",
         DEBUG: false, // 调试模式
         HISTORY_MAX: 100,
         FOLDER_MAX_DEPTH: 5, // 文件夹递归最大深度
@@ -107,7 +110,10 @@
             expandingFolders: '正在展开文件夹',
             folderTooDeep: '文件夹层级过深，已跳过部分内容',
             folderTooMany: '文件数量过多，已达到上限',
-            includeFolders: '包含文件夹'
+            includeFolders: '包含文件夹',
+            pushAria2: '推送到 Aria2',
+            exportTxt: '导出 TXT',
+            speedNote: '多线程分片已按设置配置（split / max-connection-per-server）。速度上限由夸克服务器对账号的限速策略决定，脚本不承诺突破限速；非会员通常更慢，请先确认 UA/Cookie 已带上。'
         },
         en: {
             title: 'Weiruan Quark Helper',
@@ -172,15 +178,137 @@
             expandingFolders: 'Expanding folders',
             folderTooDeep: 'Folder too deep, some content skipped',
             folderTooMany: 'Too many files, limit reached',
-            includeFolders: 'Include Folders'
+            includeFolders: 'Include Folders',
+            pushAria2: 'Push to Aria2',
+            exportTxt: 'Export TXT',
+            speedNote: 'Multi-connection split is configured (split / max-connection-per-server). Speed is capped by Quark server policy for your account; this script does not promise to bypass throttling.'
         }
     };
+
+
+    // ==================== Aria2 / 导出纯函数（可单测） ====================
+    /* TESTABLE-BEGIN */
+    const Aria2Helper = {
+        DEFAULT_RPC: 'http://127.0.0.1:6800/jsonrpc',
+        normalizeRpcUrl: (input) => {
+            let url = String(input || '').trim();
+            if (!url) return Aria2Helper.DEFAULT_RPC;
+            if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+            // 用户只填 host:port 时补 /jsonrpc；已带路径则保留
+            try {
+                const u = new URL(url);
+                if (!u.pathname || u.pathname === '/') u.pathname = '/jsonrpc';
+                return u.toString();
+            } catch (e) { return url; }
+        },
+        clampInt: (v, min, max, dflt) => {
+            const n = parseInt(v, 10);
+            if (!Number.isFinite(n)) return dflt;
+            return Math.min(max, Math.max(min, n));
+        },
+        sanitizeRelPath: (path) => String(path || '')
+            .replace(/\\/g, '/')
+            .split('/')
+            .filter(seg => seg && seg !== '.' && seg !== '..')
+            .join('/'),
+        // 构造 aria2.addUri JSON-RPC 请求体。cookie/ua 由调用方传入，保持纯函数。
+        buildAddUriPayload: (file, cfg, cookie, ua, id) => {
+            cfg = cfg || {};
+            const split = Aria2Helper.clampInt(cfg.split, 1, 32, 16);
+            // aria2 官方 max-connection-per-server 上限为 16（自编译版除外），超了会被拒
+            const maxConn = Aria2Helper.clampInt(cfg.maxConn, 1, 16, 16);
+            const folderPath = Aria2Helper.sanitizeRelPath(file.folderPath || '');
+            const fileName = Aria2Helper.sanitizeRelPath(file.file_name || 'download');
+            const baseDir = String(cfg.dir || '').trim().replace(/\/+$/, '');
+            const options = {
+                'continue': 'true',
+                'split': String(split),
+                'max-connection-per-server': String(maxConn),
+                'user-agent': ua || '',
+                'header': [
+                    'User-Agent: ' + (ua || ''),
+                    'Referer: https://pan.quark.cn/'
+                ]
+            };
+            if (cookie) options.header.push('Cookie: ' + cookie);
+            if (baseDir) {
+                options.dir = folderPath ? baseDir + '/' + folderPath : baseDir;
+                options.out = fileName;
+            } else {
+                options.out = folderPath ? folderPath + '/' + fileName : fileName;
+            }
+            const params = [];
+            if (cfg.secret) params.push('token:' + cfg.secret);
+            params.push([file.download_url]);
+            params.push(options);
+            return { jsonrpc: '2.0', id: id || ('weiruan-' + Date.now()), method: 'aria2.addUri', params };
+        },
+        buildVersionPayload: (cfg, id) => {
+            const params = [];
+            if (cfg && cfg.secret) params.push('token:' + cfg.secret);
+            return { jsonrpc: '2.0', id: id || 'weiruan-version', method: 'aria2.getVersion', params };
+        },
+        // 批量导出 TXT：注释行带文件名/大小，下一行直链；plain=true 时只输出直链
+        generateTxtExport: (files, opts) => {
+            opts = opts || {};
+            const list = (files || []).filter(f => f && f.download_url);
+            if (opts.plain) return list.map(f => f.download_url).join('\n') + (list.length ? '\n' : '');
+            const lines = ['# 威软夸克助手批量导出 · 共 ' + list.length + ' 个文件 · 直链有时效，请尽快下载'];
+            list.forEach(f => {
+                const name = f.fullPath || f.file_name || '';
+                lines.push('# ' + name + (f.size ? ' (' + f.size + ' bytes)' : ''));
+                lines.push(f.download_url);
+            });
+            return lines.join('\n') + '\n';
+        },
+        // aria2 输入文件格式（aria2c -i links.txt），带分片与请求头
+        generateAria2Input: (files, cfg, cookie, ua) => {
+            cfg = cfg || {};
+            const split = Aria2Helper.clampInt(cfg.split, 1, 32, 16);
+            const maxConn = Aria2Helper.clampInt(cfg.maxConn, 1, 16, 16);
+            return (files || []).filter(f => f && f.download_url).map(f => {
+                const out = Aria2Helper.sanitizeRelPath(f.fullPath || f.file_name || 'download');
+                const lines = [f.download_url,
+                    '  out=' + out,
+                    '  split=' + split,
+                    '  max-connection-per-server=' + maxConn,
+                    '  continue=true',
+                    '  user-agent=' + (ua || ''),
+                    '  header=Referer: https://pan.quark.cn/'];
+                if (cookie) lines.push('  header=Cookie: ' + cookie);
+                if (cfg.dir) lines.push('  dir=' + String(cfg.dir).trim());
+                return lines.join('\n');
+            }).join('\n');
+        },
+        escapeHtml: (str) => String(str == null ? '' : str)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+        // 粗略耗时估算，仅用于提示，不代表实际速度
+        estimateSeconds: (bytes, bytesPerSec) => {
+            if (!bytes || !bytesPerSec || bytesPerSec <= 0) return null;
+            return Math.ceil(bytes / bytesPerSec);
+        }
+    };
+    /* TESTABLE-END */
 
     // ==================== 状态管理 ====================
     const State = {
         lang: GM_getValue('weiruan_lang', 'zh'),
         theme: GM_getValue('weiruan_theme', 'auto'),
         history: GM_getValue('weiruan_history', []),
+        aria2: Object.assign(
+            { rpcUrl: Aria2Helper.DEFAULT_RPC, secret: '', dir: '', split: 16, maxConn: 16 },
+            GM_getValue('weiruan_aria2', {}) || {}
+        ),
+
+        setAria2(cfg) {
+            this.aria2 = Object.assign({}, this.aria2, cfg || {});
+            this.aria2.rpcUrl = Aria2Helper.normalizeRpcUrl(this.aria2.rpcUrl);
+            this.aria2.split = Aria2Helper.clampInt(this.aria2.split, 1, 32, 16);
+            this.aria2.maxConn = Aria2Helper.clampInt(this.aria2.maxConn, 1, 16, 16);
+            GM_setValue('weiruan_aria2', this.aria2);
+            return this.aria2;
+        },
 
         getLang() {
             return i18n[this.lang] || i18n.zh;
@@ -580,7 +708,7 @@
                 const outputPath = f.fullPath || f.file_name;
                 // 如果有子目录，先创建目录
                 const dirCmd = f.folderPath ? `mkdir -p "${f.folderPath}" && ` : '';
-                return `${dirCmd}aria2c -c -x 16 -s 16 "${f.download_url}" -o "${outputPath}" -U "${ua}" --header="Cookie: ${document.cookie}"`;
+                return `${dirCmd}aria2c -c -x ${State.aria2.maxConn} -s ${State.aria2.split} "${f.download_url}" -o "${outputPath}" -U "${ua}" --header="Cookie: ${document.cookie}"`;
             }).join('\n\n');
         },
 
@@ -593,6 +721,71 @@
                 const dirCmd = f.folderPath ? `mkdir -p "${f.folderPath}" && ` : '';
                 return `${dirCmd}curl -L -C - "${f.download_url}" -o "${outputPath}" -A "${ua}" -b "${document.cookie}"`;
             }).join('\n\n');
+        },
+
+        // Aria2 RPC 单次请求（GM_xmlhttpRequest 可跨域到本机 AriaNg/aria2）
+        aria2Rpc: (payload) => new Promise((resolve, reject) => {
+            const url = Aria2Helper.normalizeRpcUrl(State.aria2.rpcUrl);
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url,
+                headers: { 'Content-Type': 'application/json' },
+                data: JSON.stringify(payload),
+                timeout: 10000,
+                onload: (res) => {
+                    let body = null;
+                    try { body = JSON.parse(res.responseText || '{}'); } catch (e) { /* 非 JSON */ }
+                    if (res.status === 401 || (body && body.error && /unauthor/i.test(body.error.message || ''))) {
+                        reject(new Error('Aria2 RPC 密钥不正确（Unauthorized），请检查设置里的 RPC 密钥'));
+                    } else if (body && body.error) {
+                        reject(new Error('Aria2 返回错误：' + (body.error.message || JSON.stringify(body.error))));
+                    } else if (res.status >= 200 && res.status < 300 && body && body.result !== undefined) {
+                        resolve(body.result);
+                    } else {
+                        reject(new Error('Aria2 RPC 响应异常（HTTP ' + res.status + '），请确认地址是 http://127.0.0.1:6800/jsonrpc 这类形式'));
+                    }
+                },
+                onerror: () => reject(new Error('连不上 Aria2 RPC（' + url + '）。请先启动 aria2 并开启 RPC：aria2c --enable-rpc --rpc-listen-all=false --rpc-allow-origin-all，AriaNg 用户确认其后端 aria2 在运行')),
+                ontimeout: () => reject(new Error('Aria2 RPC 请求超时，请确认 aria2/AriaNg 后端在运行且地址端口正确'))
+            });
+        }),
+
+        // 批量推送到 Aria2/AriaNg，逐个推送并汇报成功/失败数
+        pushToAria2: async (files) => {
+            const list = (files || []).filter(f => f && f.download_url);
+            if (!list.length) { Utils.toast('没有可推送的直链', 'error'); return { ok: 0, fail: 0 }; }
+            Utils.toast(`🚀 正在推送 ${list.length} 个文件到 Aria2...`, 'info');
+            let ok = 0, fail = 0, lastErr = '';
+            for (let i = 0; i < list.length; i++) {
+                try {
+                    await Utils.aria2Rpc(Aria2Helper.buildAddUriPayload(list[i], State.aria2, document.cookie, CONFIG.UA, 'weiruan-' + i));
+                    ok++;
+                } catch (e) { fail++; lastErr = e.message || String(e); }
+            }
+            if (fail === 0) Utils.toast(`✅ 已推送 ${ok} 个任务到 Aria2/AriaNg`);
+            else Utils.toast(`⚠️ 推送完成：成功 ${ok}，失败 ${fail}。${lastErr}`, 'error');
+            return { ok, fail };
+        },
+
+        testAria2: async () => {
+            try {
+                const v = await Utils.aria2Rpc(Aria2Helper.buildVersionPayload(State.aria2));
+                Utils.toast('✅ Aria2 连接正常，版本 ' + (v && v.version ? v.version : '未知'));
+                return true;
+            } catch (e) {
+                Utils.toast('❌ ' + (e.message || e), 'error');
+                return false;
+            }
+        },
+
+        downloadTextFile: (filename, text) => {
+            const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
         },
 
         toast: (msg, type = 'success') => {
@@ -1569,6 +1762,11 @@
                     color: white;
                 }
 
+                .weiruan-file-btn.push {
+                    background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
+                    color: white;
+                }
+
                 .weiruan-file-btn:hover {
                     transform: scale(1.05);
                 }
@@ -2213,6 +2411,7 @@
                         <a href="${safeUrl}" target="_blank" class="weiruan-file-btn idm">⬇️ IDM</a>
                         <button class="weiruan-file-btn curl" data-index="${index}">📋 cURL</button>
                         <button class="weiruan-file-btn aria2" data-index="${index}">🚀 aria2</button>
+                        <button class="weiruan-file-btn push" data-index="${index}">📡 推送</button>
                     </div>
                 </div>`;
             }).join('');
@@ -2264,8 +2463,12 @@
                             <button class="weiruan-action-btn primary" id="weiruan-copy-all">📦 ${L.copyAll}</button>
                             <button class="weiruan-action-btn success" id="weiruan-copy-aria2">🚀 ${L.copyAria2}</button>
                             <button class="weiruan-action-btn secondary" id="weiruan-copy-curl">📋 ${L.copyCurl}</button>
+                            <button class="weiruan-action-btn success" id="weiruan-push-aria2">📡 ${L.pushAria2}</button>
+                            <button class="weiruan-action-btn secondary" id="weiruan-export-txt">📄 ${L.exportTxt}</button>
+                            <button class="weiruan-action-btn secondary" id="weiruan-export-aria2txt">🧾 aria2 输入文件</button>
                         </div>
                     </div>
+                    <div style="padding:0 24px 8px;font-size:12px;color:var(--weiruan-text-secondary,#888);line-height:1.6;">ℹ️ ${L.speedNote}</div>
                     <div class="weiruan-modal-body" id="weiruan-file-list">
                         ${fileListHTML}
                     </div>
@@ -2297,6 +2500,29 @@
                                 <option value="zh" ${State.lang === 'zh' ? 'selected' : ''}>中文</option>
                                 <option value="en" ${State.lang === 'en' ? 'selected' : ''}>English</option>
                             </select>
+                        </div>
+                        <div class="weiruan-settings-item" style="flex-direction:column;align-items:stretch;gap:8px;">
+                            <span class="weiruan-settings-label">📡 Aria2 / AriaNg RPC（一键推送）</span>
+                            <label style="font-size:12px;">RPC 地址
+                                <input class="weiruan-select" style="width:100%;box-sizing:border-box;" id="weiruan-aria2-rpc" value="${Aria2Helper.escapeHtml(State.aria2.rpcUrl)}" placeholder="http://127.0.0.1:6800/jsonrpc">
+                            </label>
+                            <label style="font-size:12px;">RPC 密钥（--rpc-secret，没设留空；只存本机油猴存储）
+                                <input class="weiruan-select" style="width:100%;box-sizing:border-box;" type="password" id="weiruan-aria2-secret" value="${Aria2Helper.escapeHtml(State.aria2.secret)}" autocomplete="off">
+                            </label>
+                            <label style="font-size:12px;">下载目录（留空用 aria2 默认目录；填了会保留文件夹子目录）
+                                <input class="weiruan-select" style="width:100%;box-sizing:border-box;" id="weiruan-aria2-dir" value="${Aria2Helper.escapeHtml(State.aria2.dir)}" placeholder="如 D:/Downloads 或 /home/user/Downloads">
+                            </label>
+                            <label style="font-size:12px;">分片 split / 每服务器连接 max-connection-per-server
+                                <span style="display:flex;gap:8px;">
+                                    <input class="weiruan-select" style="flex:1;" type="number" min="1" max="32" id="weiruan-aria2-split" value="${State.aria2.split}">
+                                    <input class="weiruan-select" style="flex:1;" type="number" min="1" max="16" id="weiruan-aria2-maxconn" value="${State.aria2.maxConn}">
+                                </span>
+                            </label>
+                            <span style="display:flex;gap:8px;">
+                                <button class="weiruan-action-btn primary" id="weiruan-aria2-save">💾 保存 Aria2 设置</button>
+                                <button class="weiruan-action-btn secondary" id="weiruan-aria2-test">🔌 测试连接</button>
+                            </span>
+                            <span style="font-size:12px;color:var(--weiruan-text-secondary,#888);line-height:1.6;">启动示例：aria2c --enable-rpc --rpc-listen-port=6800 --rpc-allow-origin-all（设了 --rpc-secret 就把密钥填上面）。AriaNg 只是前端，推送到它背后的 aria2 后任务会出现在 AriaNg 里。</span>
                         </div>
                         <div class="weiruan-settings-item">
                             <span class="weiruan-settings-label">⌨️ 快捷键</span>
@@ -2348,6 +2574,44 @@
                 Utils.toast(`✅ cURL ${L.copied}`);
             });
 
+            document.getElementById('weiruan-push-aria2')?.addEventListener('click', () => {
+                Utils.pushToAria2(data);
+            });
+
+            document.getElementById('weiruan-export-txt')?.addEventListener('click', () => {
+                Utils.downloadTextFile('weiruan-quark-links.txt', Aria2Helper.generateTxtExport(data));
+                Utils.toast(`✅ ${L.exportTxt}（${data.length} ${L.files}）`);
+            });
+
+            document.getElementById('weiruan-export-aria2txt')?.addEventListener('click', () => {
+                Utils.downloadTextFile('weiruan-quark-aria2.txt',
+                    Aria2Helper.generateAria2Input(data, State.aria2, document.cookie, CONFIG.UA));
+                Utils.toast('✅ 已导出 aria2 输入文件（aria2c -i weiruan-quark-aria2.txt）');
+            });
+
+            modal.querySelectorAll('.weiruan-file-btn.push').forEach(btn => {
+                btn.addEventListener('click', (e) => {
+                    const index = parseInt(e.currentTarget.getAttribute('data-index'));
+                    if (data[index]) Utils.pushToAria2([data[index]]);
+                });
+            });
+
+            const readAria2Form = () => State.setAria2({
+                rpcUrl: document.getElementById('weiruan-aria2-rpc')?.value,
+                secret: document.getElementById('weiruan-aria2-secret')?.value || '',
+                dir: document.getElementById('weiruan-aria2-dir')?.value || '',
+                split: document.getElementById('weiruan-aria2-split')?.value,
+                maxConn: document.getElementById('weiruan-aria2-maxconn')?.value
+            });
+            document.getElementById('weiruan-aria2-save')?.addEventListener('click', () => {
+                readAria2Form();
+                Utils.toast('✅ Aria2 设置已保存');
+            });
+            document.getElementById('weiruan-aria2-test')?.addEventListener('click', () => {
+                readAria2Form();
+                Utils.testAria2();
+            });
+
             // 单文件复制
             modal.querySelectorAll('.weiruan-file-btn.curl').forEach(btn => {
                 btn.addEventListener('click', (e) => {
@@ -2363,7 +2627,7 @@
                 btn.addEventListener('click', (e) => {
                     const index = parseInt(e.target.getAttribute('data-index'));
                     const f = data[index];
-                    const aria2 = `aria2c -c -x 16 -s 16 "${f.download_url}" -o "${f.file_name}" -U "${CONFIG.UA}" --header="Cookie: ${document.cookie}"`;
+                    const aria2 = `aria2c -c -x ${State.aria2.maxConn} -s ${State.aria2.split} "${f.download_url}" -o "${f.file_name}" -U "${CONFIG.UA}" --header="Cookie: ${document.cookie}"`;
                     GM_setClipboard(aria2);
                     Utils.toast(`✅ aria2 ${L.copied}`);
                 });
