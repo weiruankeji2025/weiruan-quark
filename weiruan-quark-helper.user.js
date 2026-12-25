@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         威软夸克助手
 // @namespace    Weiruan-Quark-Helper
-// @version      1.2.0
+// @version      1.2.1
 // @description  夸克网盘增强下载助手。支持批量下载、直链批量导出TXT、Aria2/AriaNg RPC一键推送、IDM/cURL、下载历史、文件过滤、深色模式、快捷键操作。
 // @author       威软科技
 // @license      MIT
@@ -34,7 +34,7 @@
         FOLDER_LIST_API: "https://drive.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=",
         UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch",
         DEPTH: 25,
-        VERSION: "1.2.0",
+        VERSION: "1.2.1",
         DEBUG: false, // 调试模式
         HISTORY_MAX: 100,
         FOLDER_MAX_DEPTH: 5, // 文件夹递归最大深度
@@ -206,11 +206,45 @@
             if (!Number.isFinite(n)) return dflt;
             return Math.min(max, Math.max(min, n));
         },
-        sanitizeRelPath: (path) => String(path || '')
+        // 剥离控制字符（含换行）：防 aria2 输入文件选项注入、TXT 注释伪造行、shell 命令换行注入
+        stripControl: (str) => String(str == null ? '' : str).replace(/[\u0000-\u001f\u007f]/g, ''),
+        sanitizeRelPath: (path) => Aria2Helper.stripControl(path)
             .replace(/\\/g, '/')
             .split('/')
+            .map(seg => seg.trim())
             .filter(seg => seg && seg !== '.' && seg !== '..')
             .join('/'),
+        // 只允许 http/https 直链进 href / 命令，其余协议（javascript: 等）一律拒绝
+        safeDownloadUrl: (url) => {
+            const u = Aria2Helper.stripControl(url).trim();
+            return /^https?:\/\//i.test(u) ? u : '';
+        },
+        // POSIX shell 单引号转义（bash/zsh 等）；Windows CMD/PowerShell 语法不同，不保证可用
+        shellQuote: (str) => "'" + Aria2Helper.stripControl(str).replace(/'/g, "'\\''") + "'",
+        // 单文件 aria2 / cURL 命令（纯函数，可单测）；无合法直链返回空串
+        buildAria2Command: (file, cfg, cookie, ua) => {
+            cfg = cfg || {};
+            const url = Aria2Helper.safeDownloadUrl(file && file.download_url);
+            if (!url) return '';
+            const split = Aria2Helper.clampInt(cfg.split, 1, 32, 16);
+            const maxConn = Aria2Helper.clampInt(cfg.maxConn, 1, 16, 16);
+            const folderPath = Aria2Helper.sanitizeRelPath(file.folderPath || '');
+            const out = Aria2Helper.sanitizeRelPath(file.fullPath || file.file_name || '') || 'download';
+            const dirCmd = folderPath ? 'mkdir -p ' + Aria2Helper.shellQuote(folderPath) + ' && ' : '';
+            return dirCmd + 'aria2c -c -x ' + maxConn + ' -s ' + split + ' ' + Aria2Helper.shellQuote(url)
+                + ' -o ' + Aria2Helper.shellQuote(out) + ' -U ' + Aria2Helper.shellQuote(ua || '')
+                + ' --header=' + Aria2Helper.shellQuote('Cookie: ' + Aria2Helper.stripControl(cookie || ''));
+        },
+        buildCurlCommand: (file, cookie, ua) => {
+            const url = Aria2Helper.safeDownloadUrl(file && file.download_url);
+            if (!url) return '';
+            const folderPath = Aria2Helper.sanitizeRelPath(file.folderPath || '');
+            const out = Aria2Helper.sanitizeRelPath(file.fullPath || file.file_name || '') || 'download';
+            const dirCmd = folderPath ? 'mkdir -p ' + Aria2Helper.shellQuote(folderPath) + ' && ' : '';
+            return dirCmd + 'curl -L -C - ' + Aria2Helper.shellQuote(url)
+                + ' -o ' + Aria2Helper.shellQuote(out) + ' -A ' + Aria2Helper.shellQuote(ua || '')
+                + ' -b ' + Aria2Helper.shellQuote(Aria2Helper.stripControl(cookie || ''));
+        },
         // 构造 aria2.addUri JSON-RPC 请求体。cookie/ua 由调用方传入，保持纯函数。
         buildAddUriPayload: (file, cfg, cookie, ua, id) => {
             cfg = cfg || {};
@@ -218,19 +252,19 @@
             // aria2 官方 max-connection-per-server 上限为 16（自编译版除外），超了会被拒
             const maxConn = Aria2Helper.clampInt(cfg.maxConn, 1, 16, 16);
             const folderPath = Aria2Helper.sanitizeRelPath(file.folderPath || '');
-            const fileName = Aria2Helper.sanitizeRelPath(file.file_name || 'download');
-            const baseDir = String(cfg.dir || '').trim().replace(/\/+$/, '');
+            const fileName = Aria2Helper.sanitizeRelPath(file.file_name || '') || 'download';
+            const baseDir = Aria2Helper.stripControl(cfg.dir || '').trim().replace(/\/+$/, '');
             const options = {
                 'continue': 'true',
                 'split': String(split),
                 'max-connection-per-server': String(maxConn),
-                'user-agent': ua || '',
+                'user-agent': Aria2Helper.stripControl(ua || ''),
                 'header': [
-                    'User-Agent: ' + (ua || ''),
+                    'User-Agent: ' + Aria2Helper.stripControl(ua || ''),
                     'Referer: https://pan.quark.cn/'
                 ]
             };
-            if (cookie) options.header.push('Cookie: ' + cookie);
+            if (cookie) options.header.push('Cookie: ' + Aria2Helper.stripControl(cookie));
             if (baseDir) {
                 options.dir = folderPath ? baseDir + '/' + folderPath : baseDir;
                 options.out = fileName;
@@ -251,13 +285,13 @@
         // 批量导出 TXT：注释行带文件名/大小，下一行直链；plain=true 时只输出直链
         generateTxtExport: (files, opts) => {
             opts = opts || {};
-            const list = (files || []).filter(f => f && f.download_url);
-            if (opts.plain) return list.map(f => f.download_url).join('\n') + (list.length ? '\n' : '');
+            const list = (files || []).filter(f => f && Aria2Helper.safeDownloadUrl(f.download_url));
+            if (opts.plain) return list.map(f => Aria2Helper.safeDownloadUrl(f.download_url)).join('\n') + (list.length ? '\n' : '');
             const lines = ['# 威软夸克助手批量导出 · 共 ' + list.length + ' 个文件 · 直链有时效，请尽快下载'];
             list.forEach(f => {
-                const name = f.fullPath || f.file_name || '';
+                const name = Aria2Helper.stripControl(f.fullPath || f.file_name || '');
                 lines.push('# ' + name + (f.size ? ' (' + f.size + ' bytes)' : ''));
-                lines.push(f.download_url);
+                lines.push(Aria2Helper.safeDownloadUrl(f.download_url));
             });
             return lines.join('\n') + '\n';
         },
@@ -266,17 +300,17 @@
             cfg = cfg || {};
             const split = Aria2Helper.clampInt(cfg.split, 1, 32, 16);
             const maxConn = Aria2Helper.clampInt(cfg.maxConn, 1, 16, 16);
-            return (files || []).filter(f => f && f.download_url).map(f => {
-                const out = Aria2Helper.sanitizeRelPath(f.fullPath || f.file_name || 'download');
-                const lines = [f.download_url,
+            return (files || []).filter(f => f && Aria2Helper.safeDownloadUrl(f.download_url)).map(f => {
+                const out = Aria2Helper.sanitizeRelPath(f.fullPath || f.file_name || '') || 'download';
+                const lines = [Aria2Helper.safeDownloadUrl(f.download_url),
                     '  out=' + out,
                     '  split=' + split,
                     '  max-connection-per-server=' + maxConn,
                     '  continue=true',
-                    '  user-agent=' + (ua || ''),
+                    '  user-agent=' + Aria2Helper.stripControl(ua || ''),
                     '  header=Referer: https://pan.quark.cn/'];
-                if (cookie) lines.push('  header=Cookie: ' + cookie);
-                if (cfg.dir) lines.push('  dir=' + String(cfg.dir).trim());
+                if (cookie) lines.push('  header=Cookie: ' + Aria2Helper.stripControl(cookie));
+                if (cfg.dir && Aria2Helper.stripControl(cfg.dir).trim()) lines.push('  dir=' + Aria2Helper.stripControl(cfg.dir).trim());
                 return lines.join('\n');
             }).join('\n');
         },
@@ -397,7 +431,7 @@
                 }
             }
 
-            console.log('[威软夸克助手] 分享参数:', { pwdId, stoken: stoken ? '已获取' : '未获取' });
+            Utils.log('分享参数:', { pwdId, stoken: stoken ? '已获取' : '未获取' });
             return { pwdId, stoken };
         },
 
@@ -702,25 +736,13 @@
         },
 
         generateAria2Commands: (files) => {
-            return files.map(f => {
-                const ua = CONFIG.UA;
-                // 如果有文件夹路径，使用完整路径
-                const outputPath = f.fullPath || f.file_name;
-                // 如果有子目录，先创建目录
-                const dirCmd = f.folderPath ? `mkdir -p "${f.folderPath}" && ` : '';
-                return `${dirCmd}aria2c -c -x ${State.aria2.maxConn} -s ${State.aria2.split} "${f.download_url}" -o "${outputPath}" -U "${ua}" --header="Cookie: ${document.cookie}"`;
-            }).join('\n\n');
+            const cmds = (files || []).map(f => Aria2Helper.buildAria2Command(f, State.aria2, document.cookie, CONFIG.UA)).filter(Boolean);
+            return '# POSIX shell（bash/zsh）命令，含 Cookie 请勿外传；Windows CMD/PowerShell 语法不同不保证可用\n' + cmds.join('\n\n');
         },
 
         generateCurlCommands: (files) => {
-            return files.map(f => {
-                const ua = CONFIG.UA;
-                // 如果有文件夹路径，使用完整路径
-                const outputPath = f.fullPath || f.file_name;
-                // 如果有子目录，先创建目录
-                const dirCmd = f.folderPath ? `mkdir -p "${f.folderPath}" && ` : '';
-                return `${dirCmd}curl -L -C - "${f.download_url}" -o "${outputPath}" -A "${ua}" -b "${document.cookie}"`;
-            }).join('\n\n');
+            const cmds = (files || []).map(f => Aria2Helper.buildCurlCommand(f, document.cookie, CONFIG.UA)).filter(Boolean);
+            return '# POSIX shell（bash/zsh）命令，含 Cookie 请勿外传；Windows CMD/PowerShell 语法不同不保证可用\n' + cmds.join('\n\n');
         },
 
         // Aria2 RPC 单次请求（GM_xmlhttpRequest 可跨域到本机 AriaNg/aria2）
@@ -1224,19 +1246,32 @@
             return Array.from(selectedFiles.values());
         },
 
+        _running: false,
+        _shortcutsBound: false,
+
         run: async (filterType = 'all') => {
+            if (App._running) return; // 防重入：快捷键/按钮并发只跑一轮
+            App._running = true;
+            try {
+                await App._runOnce(filterType);
+            } finally {
+                App._running = false;
+            }
+        },
+
+        _runOnce: async (filterType = 'all') => {
             const btn = document.getElementById('weiruan-btn');
             const L = State.getLang();
 
             try {
                 let files = App.getSelectedFiles();
-                console.log('[威软夸克助手] 找到的原始文件:', files);
-                console.log('[威软夸克助手] 文件详情:', files.map(f => ({name: f.name, isDir: f.isDir, fid: f.fid})));
+                Utils.log('找到的原始文件:', files);
+                Utils.log('文件详情:', files.map(f => ({name: f.name, isDir: f.isDir, fid: f.fid})));
 
                 // 分离文件和文件夹
                 const folders = files.filter(f => f.isDir);
                 let regularFiles = files.filter(f => !f.isDir);
-                console.log(`[威软夸克助手] 文件: ${regularFiles.length}, 文件夹: ${folders.length}`);
+                Utils.log(`文件: ${regularFiles.length}, 文件夹: ${folders.length}`);
 
                 // 如果有文件夹，展开获取所有文件
                 if (folders.length > 0) {
@@ -1253,7 +1288,7 @@
                             folder.name,
                             0,
                             (msg) => {
-                                if (btn) btn.innerHTML = `<span class="weiruan-spinner"></span> ${msg}`;
+                                if (btn) btn.innerHTML = `<span class="weiruan-spinner"></span> ${Aria2Helper.escapeHtml(msg)}`;
                             }
                         );
                         regularFiles.push(...result.files);
@@ -1273,7 +1308,7 @@
                         Utils.toast(L.folderTooMany, 'info');
                     }
 
-                    console.log(`[威软夸克助手] 展开文件夹后共 ${regularFiles.length} 个文件`);
+                    Utils.log(`展开文件夹后共 ${regularFiles.length} 个文件`);
                 }
 
                 files = regularFiles;
@@ -1301,24 +1336,24 @@
 
                 let res;
                 const isShare = Utils.isSharePage();
-                console.log('[威软夸克助手] 页面类型:', isShare ? '分享页面' : '个人网盘');
-                console.log('[威软夸克助手] 准备请求API, fids:', files.map(f => f.fid));
+                Utils.log('页面类型:', isShare ? '分享页面' : '个人网盘');
+                Utils.log('准备请求API, fids:', files.map(f => f.fid));
 
                 if (isShare) {
                     // 分享页面处理
                     const { pwdId, stoken } = Utils.getShareParams();
-                    console.log('[威软夸克助手] 分享信息:', { pwdId, hasStoken: !!stoken });
+                    Utils.log('分享信息:', { pwdId, hasStoken: !!stoken });
 
                     // 方法1: 先尝试标准下载API（如果用户已登录可能直接可用）
-                    console.log('[威软夸克助手] 尝试标准API...');
+                    Utils.log('尝试标准API...');
                     res = await Utils.post(CONFIG.API, { fids: files.map(f => f.fid) });
-                    console.log('[威软夸克助手] 标准API返回:', res);
+                    Utils.log('标准API返回:', res);
 
                     // 方法2: 如果标准API失败，检查文件是否已有下载链接
                     if (!res || res.code !== 0 || !res.data || res.data.length === 0) {
-                        console.log('[威软夸克助手] 标准API未返回数据，检查文件自带的下载链接...');
+                        Utils.log('标准API未返回数据，检查文件自带的下载链接...');
                         const filesWithUrl = files.filter(f => f.download_url);
-                        console.log('[威软夸克助手] 已有下载链接的文件数:', filesWithUrl.length);
+                        Utils.log('已有下载链接的文件数:', filesWithUrl.length);
 
                         if (filesWithUrl.length > 0) {
                             res = {
@@ -1341,7 +1376,7 @@
                 } else {
                     // 个人网盘处理
                     res = await Utils.post(CONFIG.API, { fids: files.map(f => f.fid) });
-                    console.log('[威软夸克助手] API返回:', res);
+                    Utils.log('API返回:', res);
                 }
 
                 if (res && res.code === 0 && res.data && res.data.length > 0) {
@@ -1370,7 +1405,7 @@
                     Utils.toast(`${L.parseError}: ${res?.message || '未获取到下载链接'}`, 'error');
                 }
             } catch(e) {
-                console.error('[威软夸克助手]', e);
+                Utils.log('解析失败:', e && e.message ? e.message : e);
                 if (e && (e.status === 401 || e.status === 403)) {
                     Utils.toast('登录状态可能已失效或被限流，请刷新页面重新登录后再试', 'error');
                 } else if (e && e.status === 429) {
@@ -1391,6 +1426,7 @@
         },
 
         init: () => {
+            // SPA 站内跳转会重复调用 init：各子步骤均幂等，不重复注入样式/绑定监听
             UI.injectStyles();
             UI.createFloatButton();
             UI.applyTheme();
@@ -1398,9 +1434,16 @@
         },
 
         bindShortcuts: () => {
+            if (App._shortcutsBound) return;
+            App._shortcutsBound = true;
             document.addEventListener('keydown', (e) => {
-                // Ctrl+D 快速下载
-                if (e.ctrlKey && e.key === 'd') {
+                // Ctrl+D 快速下载；输入框/可编辑区域聚焦时不劫持（保留浏览器收藏/输入行为）
+                if (e.ctrlKey && !e.altKey && !e.metaKey && e.key && e.key.toLowerCase() === 'd') {
+                    const t = e.target;
+                    const editable = t && (t.isContentEditable ||
+                        (t.tagName && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) ||
+                        (t.closest && t.closest('[contenteditable="true"]')));
+                    if (editable) return;
                     e.preventDefault();
                     App.run();
                 }
@@ -1415,7 +1458,10 @@
 
     // ==================== 界面 ====================
     const UI = {
+        _stylesInjected: false,
         injectStyles: () => {
+            if (UI._stylesInjected) return;
+            UI._stylesInjected = true;
             GM_addStyle(`
                 @keyframes weiruan-toast-in {
                     from { opacity: 0; transform: translate(-50%, -20px); }
@@ -2315,6 +2361,7 @@
             document.body.appendChild(btn);
 
             // 添加快捷菜单
+            if (document.querySelector('.weiruan-menu')) return;
             const menu = document.createElement('div');
             menu.className = 'weiruan-menu';
             menu.innerHTML = `
@@ -2337,38 +2384,38 @@
                     Utils.toast(`调试模式已${CONFIG.DEBUG ? '开启' : '关闭'}，查看控制台获取详细信息`, 'info');
                     if (CONFIG.DEBUG) {
                         // 输出详细的页面分析
-                        console.log('==========================================');
-                        console.log('[威软夸克助手] 调试信息 v' + CONFIG.VERSION);
-                        console.log('==========================================');
-                        console.log('页面类型:', Utils.isSharePage() ? '分享页面' : '个人网盘');
-                        console.log('URL:', location.href);
+                        Utils.log('==========================================');
+                        Utils.log('调试信息 v' + CONFIG.VERSION);
+                        Utils.log('==========================================');
+                        Utils.log('页面类型:', Utils.isSharePage() ? '分享页面' : '个人网盘');
+                        Utils.log('URL:', location.href);
 
                         // 复选框分析
                         const checkboxes = document.querySelectorAll('.ant-checkbox, [class*="checkbox"]');
                         const checkedBoxes = document.querySelectorAll('.ant-checkbox-checked, .ant-checkbox-wrapper-checked, [aria-checked="true"]');
-                        console.log('复选框总数:', checkboxes.length);
-                        console.log('选中的复选框:', checkedBoxes.length);
+                        Utils.log('复选框总数:', checkboxes.length);
+                        Utils.log('选中的复选框:', checkedBoxes.length);
 
                         // 文件行分析
                         const rows = document.querySelectorAll('.ant-table-row, [class*="file-item"], [class*="fileItem"], [class*="list-item"]');
-                        console.log('文件行元素:', rows.length);
+                        Utils.log('文件行元素:', rows.length);
 
                         // 尝试分析全局状态
                         const win = unsafeWindow || window;
-                        console.log('全局变量检测:');
+                        Utils.log('全局变量检测:');
                         ['__REDUX_STORE__', 'store', '__store__', '__INITIAL_STATE__', '__DATA__'].forEach(v => {
-                            if (win[v]) console.log(`  - ${v}: 存在`);
+                            if (win[v]) Utils.log(`  - ${v}: 存在`);
                         });
 
                         // 尝试获取文件
-                        console.log('尝试获取选中文件...');
+                        Utils.log('尝试获取选中文件...');
                         const files = App.getSelectedFiles();
-                        console.log('获取到的文件:', files.length);
+                        Utils.log('获取到的文件:', files.length);
                         files.forEach((f, i) => {
-                            console.log(`  ${i+1}. ${f.name} (fid: ${f.fid}, isDir: ${f.isDir})`);
+                            Utils.log(`  ${i+1}. ${f.name} (fid: ${f.fid}, isDir: ${f.isDir})`);
                         });
 
-                        console.log('==========================================');
+                        Utils.log('==========================================');
                     }
                 }
             });
@@ -2391,24 +2438,24 @@
 
             const fileListHTML = data.map((f, index) => {
                 const icon = Utils.getFileIcon(f.file_name);
-                const safeUrl = f.download_url.replace(/"/g, '&quot;');
+                const safeUrl = Aria2Helper.escapeHtml(Aria2Helper.safeDownloadUrl(f.download_url));
                 // 显示文件夹路径
                 const folderPathHTML = f.folderPath
-                    ? `<span style="color:var(--weiruan-text-secondary);font-size:11px;margin-left:4px;">📁 ${f.folderPath}/</span>`
+                    ? `<span style="color:var(--weiruan-text-secondary);font-size:11px;margin-left:4px;">📁 ${Aria2Helper.escapeHtml(f.folderPath)}/</span>`
                     : '';
 
                 return `
                 <div class="weiruan-file-item" data-type="${Utils.getFileType(f.file_name)}">
                     <div class="weiruan-file-info">
-                        <div class="weiruan-file-name" title="${f.fullPath || f.file_name}">
+                        <div class="weiruan-file-name" title="${Aria2Helper.escapeHtml(f.fullPath || f.file_name || '')}">
                             <span>${icon}</span>
-                            <span>${f.file_name}</span>
+                            <span>${Aria2Helper.escapeHtml(f.file_name || '')}</span>
                             ${folderPathHTML}
                         </div>
                         <div class="weiruan-file-meta">${Utils.formatSize(f.size)}</div>
                     </div>
                     <div class="weiruan-file-actions">
-                        <a href="${safeUrl}" target="_blank" class="weiruan-file-btn idm">⬇️ IDM</a>
+                        <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="weiruan-file-btn idm">⬇️ IDM</a>
                         <button class="weiruan-file-btn curl" data-index="${index}">📋 cURL</button>
                         <button class="weiruan-file-btn aria2" data-index="${index}">🚀 aria2</button>
                         <button class="weiruan-file-btn push" data-index="${index}">📡 推送</button>
@@ -2419,7 +2466,7 @@
             const historyHTML = State.history.length > 0
                 ? State.history.slice(0, 20).map(h => `
                     <div class="weiruan-history-item">
-                        <span class="weiruan-history-name" title="${h.name}">${Utils.getFileIcon(h.name)} ${h.name}</span>
+                                                    <span class="weiruan-history-name" title="${Aria2Helper.escapeHtml(h.name || '')}">${Utils.getFileIcon(h.name || '')} ${Aria2Helper.escapeHtml(h.name || '')}</span>
                         <span class="weiruan-history-meta">${Utils.formatSize(h.size)} · ${Utils.formatDate(h.time)}</span>
                     </div>
                 `).join('')
@@ -2533,7 +2580,7 @@
 
                 <div class="weiruan-footer">
                     ${L.title} v${CONFIG.VERSION} ·
-                    <a href="https://github.com/weiruankeji2025/weiruan-quark" target="_blank">GitHub</a>
+                    <a href="https://github.com/weiruankeji2025/weiruan-quark" target="_blank" rel="noopener noreferrer">GitHub</a>
                 </div>
             </div>`;
 
@@ -2617,7 +2664,7 @@
                 btn.addEventListener('click', (e) => {
                     const index = parseInt(e.target.getAttribute('data-index'));
                     const f = data[index];
-                    const curl = `curl -L -C - "${f.download_url}" -o "${f.file_name}" -A "${CONFIG.UA}" -b "${document.cookie}"`;
+                    const curl = Aria2Helper.buildCurlCommand(f, document.cookie, CONFIG.UA);
                     GM_setClipboard(curl);
                     Utils.toast(`✅ cURL ${L.copied}`);
                 });
@@ -2627,7 +2674,7 @@
                 btn.addEventListener('click', (e) => {
                     const index = parseInt(e.target.getAttribute('data-index'));
                     const f = data[index];
-                    const aria2 = `aria2c -c -x ${State.aria2.maxConn} -s ${State.aria2.split} "${f.download_url}" -o "${f.file_name}" -U "${CONFIG.UA}" --header="Cookie: ${document.cookie}"`;
+                    const aria2 = Aria2Helper.buildAria2Command(f, State.aria2, document.cookie, CONFIG.UA);
                     GM_setClipboard(aria2);
                     Utils.toast(`✅ aria2 ${L.copied}`);
                 });
@@ -2743,7 +2790,7 @@
             // 最近下载
             const recentHTML = history.slice(0, 5).map(h => `
                 <div class="weiruan-starmap-recent-item">
-                    <div class="weiruan-starmap-recent-name" title="${h.name}">${Utils.getFileIcon(h.name)} ${h.name}</div>
+                                        <div class="weiruan-starmap-recent-name" title="${Aria2Helper.escapeHtml(h.name || '')}">${Utils.getFileIcon(h.name || '')} ${Aria2Helper.escapeHtml(h.name || '')}</div>
                     <div class="weiruan-starmap-recent-meta">${Utils.formatSize(h.size)} · ${Utils.formatDate(h.time)}</div>
                 </div>
             `).join('');
@@ -2921,7 +2968,7 @@
 
             const L = State.getLang();
             tooltip.innerHTML = `
-                <div class="weiruan-starmap-tooltip-name">${Utils.getFileIcon(file.name)} ${file.name}</div>
+                                <div class="weiruan-starmap-tooltip-name">${Utils.getFileIcon(file.name || '')} ${Aria2Helper.escapeHtml(file.name || '')}</div>
                 <div class="weiruan-starmap-tooltip-meta">
                     <span>📦 ${Utils.formatSize(file.size)}</span>
                     <span>📅 ${Utils.formatDate(file.time)}</span>
@@ -2959,7 +3006,7 @@
     // ==================== 初始化 ====================
     setTimeout(() => {
         App.init();
-        console.log(`[威软夸克助手] v${CONFIG.VERSION} 已加载`);
+        Utils.log(`v${CONFIG.VERSION} 已加载`);
 
         // 监听URL变化（SPA应用）
         let lastUrl = location.href;

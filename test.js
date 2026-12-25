@@ -1,11 +1,11 @@
-// 威软夸克助手 v1.2.0 单元测试：提取脚本中 Aria2Helper 纯函数段进行验证
+// 威软夸克助手 v1.2.1 单元测试：提取脚本中 Aria2Helper 纯函数段进行验证
 // 运行：node test.js
 const fs = require('fs');
 const assert = require('assert');
 const src = fs.readFileSync(__dirname + '/weiruan-quark-helper.user.js', 'utf8');
 
-assert(src.includes('// @version      1.2.0'), '版本号应为 1.2.0');
-assert(src.includes('VERSION: "1.2.0"'), 'CONFIG.VERSION 应为 1.2.0');
+assert(src.includes('// @version      1.2.1'), '版本号应为 1.2.1');
+assert(src.includes('VERSION: "1.2.1"'), 'CONFIG.VERSION 应为 1.2.1');
 
 const begin = src.indexOf('/* TESTABLE-BEGIN */');
 const end = src.indexOf('/* TESTABLE-END */');
@@ -94,5 +94,72 @@ t('estimateSeconds', () => {
   assert.strictEqual(Aria2Helper.estimateSeconds(1000, 100), 10);
   assert.strictEqual(Aria2Helper.estimateSeconds(1000, 0), null);
 });
+
+t('sanitizeRelPath 剥离换行/控制字符（防 aria2 输入文件注入）', () => {
+  assert.strictEqual(Aria2Helper.sanitizeRelPath('x\n  dir=/tmp/evil'), 'x  dir=/tmp/evil');
+  assert.strictEqual(Aria2Helper.sanitizeRelPath('a\r\nb\tc\u0000.txt'), 'abc.txt');
+  assert.strictEqual(Aria2Helper.sanitizeRelPath('..'), '');
+  assert.strictEqual(Aria2Helper.sanitizeRelPath('../..'), '');
+});
+
+t('generateAria2Input 换行注入复现用例不再产生额外选项行', () => {
+  const evil = { file_name: 'x\n  dir=/tmp/evil', download_url: 'https://dl/x' };
+  const input = Aria2Helper.generateAria2Input([evil], {}, 'c=1\n  dir=/tmp/evil2', 'UA\nx');
+  assert(!input.split('\n').some(l => l.trim() === 'dir=/tmp/evil'), '不应出现注入的 dir 行');
+  assert(!input.includes('dir=/tmp/evil2\n') && !input.split('\n').some(l => l.trim() === 'dir=/tmp/evil2'));
+  assert(input.includes('  out=x  dir=/tmp/evil'));
+});
+
+t('异常文件名默认名兜底（out 不为空）', () => {
+  const input = Aria2Helper.generateAria2Input([{ file_name: '..', download_url: 'https://dl/x' }], {}, '', 'UA');
+  assert(input.includes('  out=download'));
+  const p = Aria2Helper.buildAddUriPayload({ file_name: '..', download_url: 'https://dl/x' }, {}, '', 'UA');
+  assert.strictEqual(p.params[1].out, 'download');
+});
+
+t('safeDownloadUrl 只允许 http/https', () => {
+  assert.strictEqual(Aria2Helper.safeDownloadUrl('https://dl/x'), 'https://dl/x');
+  assert.strictEqual(Aria2Helper.safeDownloadUrl('javascript:alert(1)'), '');
+  assert.strictEqual(Aria2Helper.safeDownloadUrl('data:text/html,x'), '');
+  assert.strictEqual(Aria2Helper.safeDownloadUrl('//evil.example/x'), '');
+  assert.strictEqual(Aria2Helper.buildAria2Command({ file_name: 'a', download_url: 'javascript:alert(1)' }, {}, '', 'UA'), '');
+  assert.strictEqual(Aria2Helper.generateTxtExport([{ file_name: 'a', download_url: 'javascript:alert(1)' }], { plain: true }), '');
+});
+
+t('shellQuote / aria2 / cURL 命令转义（真实 bash 执行验证）', () => {
+  const { execFileSync } = require('child_process');
+  const evil = `a"b $(touch /tmp/pwn) \`id\` 'q' ; rm -rf ~ $HOME`;
+  const out = execFileSync('bash', ['-c', 'printf %s ' + Aria2Helper.shellQuote(evil)], { encoding: 'utf8' });
+  assert.strictEqual(out, evil);
+  const f = { file_name: evil + '.mp4', folderPath: 'dir";$(id)', fullPath: 'dir";$(id)/' + evil + '.mp4', download_url: 'https://dl/x?a=$(id)&b="q"' };
+  const cmd = Aria2Helper.buildAria2Command(f, { split: 16, maxConn: 16 }, 'c=$(id)', 'UA"x');
+  assert(cmd.startsWith("mkdir -p 'dir\";$(id)' && aria2c -c -x 16 -s 16 'https://dl/x?a=$(id)&b=\"q\"' -o '"));
+  assert(!cmd.includes('\n'));
+  const curl = Aria2Helper.buildCurlCommand(f, 'c=$(id)', 'UA');
+  assert(curl.includes("curl -L -C - 'https://dl/x?a=$(id)&b=\"q\"'"));
+  assert(!curl.includes('\n'));
+  // 用 bash -n 做语法检查（不执行）
+  execFileSync('bash', ['-n'], { input: cmd + '\n' + curl + '\n' });
+});
+
+t('generateTxtExport 文件名换行不伪造直链行', () => {
+  const txt = Aria2Helper.generateTxtExport([{ file_name: 'a\nhttps://evil.example/x', size: 1, download_url: 'https://dl/real' }]);
+  const lines = txt.trim().split('\n');
+  assert.strictEqual(lines.length, 3);
+  assert.strictEqual(lines[2], 'https://dl/real');
+});
+
+t('源码回归：日志收敛 / 转义 / 防重入 / Ctrl+D 输入框守卫', () => {
+  assert.strictEqual((src.match(/console\.log/g) || []).length, 1, 'console.log 只应剩 Utils.log 定义一处');
+  assert(!src.includes('console.error'), '不应有无条件 console.error');
+  assert(src.includes('rel="noopener noreferrer"'), '外链应带 rel=noopener');
+  assert(src.includes('Aria2Helper.escapeHtml(f.file_name'), '文件名进 innerHTML 前应转义');
+  assert(src.includes('Aria2Helper.escapeHtml(h.name'), '历史名进 innerHTML 前应转义');
+  assert(src.includes('App._running'), 'App.run 应有防重入锁');
+  assert(src.includes('_shortcutsBound'), '快捷键绑定应幂等');
+  assert(src.includes('_stylesInjected'), '样式注入应幂等');
+  assert(src.includes('isContentEditable'), 'Ctrl+D 应避开可编辑区域');
+});
+
 
 console.log(`\n全部 ${passed} 组测试通过`);

@@ -53,20 +53,23 @@ Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)
 
 1. 先启动 aria2 并开启 RPC（AriaNg 用户确认它背后的 aria2 在运行即可）：
    ```bash
-   aria2c --enable-rpc --rpc-listen-port=6800 --rpc-allow-origin-all
+   aria2c --enable-rpc --rpc-listen-all=false --rpc-listen-port=6800 --rpc-allow-origin-all
    # 设了密钥就加：--rpc-secret=你的密钥
    ```
 2. 解析出直链后打开弹窗「⚙️ 设置」，填 RPC 地址（默认 `http://127.0.0.1:6800/jsonrpc`）、密钥（没设留空）、下载目录（可留空）和分片数，点「保存」再「测试连接」。
 3. 回到文件列表点「📡 推送到 Aria2」整批推送，或每个文件右侧「📡 推送」单推。推送时自动带文件名（保留文件夹子目录）、UA、Cookie、Referer 与 `split` / `max-connection-per-server` 分片参数。
 4. 配置只存在本机油猴存储里，不上传任何服务器。连不上时脚本会明确提示是地址、密钥还是 aria2 没启动的问题。
+5. **安全提醒**：推送时会把夸克 Cookie 发给所填的 RPC 地址，RPC 只填本机（`127.0.0.1`）或可信地址；远程 RPC 必须用 https 并设置 `--rpc-secret`，不要填明文 http 的远程地址。
 
 ### aria2 命令 / 输入文件
 
 不想开 RPC 也可以用命令方式，粘贴到终端即可多线程下载：
 
 ```bash
-aria2c -c -x 16 -s 16 "下载链接" -o "文件名" -U "UA" --header="Cookie: xxx"
+aria2c -c -x 16 -s 16 '下载链接' -o '文件名' -U 'UA' --header='Cookie: xxx'
 ```
+
+> 脚本复制出的 aria2 / cURL 命令为 **POSIX shell（bash / zsh 等）** 语法，参数已做单引号转义；Windows CMD / PowerShell 语法不同，不保证可直接粘贴，Windows 用户请优先用上面的 RPC 一键推送或 aria2 输入文件。导出的命令、TXT 与 aria2 输入文件含 Cookie，**请勿外传**。
 
 - `-c` 断点续传，`-x 16` 每服务器最大连接数，`-s 16` 分片数
 - **用 AriaNg 图形界面**：优先用上面的 RPC 一键推送，任务会直接出现在 AriaNg 里。手动方式：在 AriaNg 里新建任务，把脚本复制的「直链」粘贴进去，并在任务选项里把 User-Agent 设为上面那串、Header 里加上 `Cookie: 你的Cookie`。AriaNg 本身只是 aria2 的前端，速度和命令行一致。
@@ -95,6 +98,14 @@ A: 下载工具没配 UA 或 Cookie 过期。按上方配置 UA，并重新解�
 A: 文件较多时先滚动页面加载完再勾选；文件夹递归上限 5 层、单次 500 个文件。
 
 ## 更新日志
+
+### v1.2.1
+- 安全修复：文件名/路径/历史记录插入弹窗前统一 HTML 转义，直链只允许 http/https 并加 `rel="noopener noreferrer"`，特殊字符文件名不再破坏弹窗结构
+- 安全修复：aria2 / cURL 导出命令（批量与单文件）做 POSIX shell 单引号转义，文件名含引号、`$()`、反引号时粘贴执行不再误执行；命令为 bash/zsh 语法，Windows CMD/PowerShell 不保证可用
+- 安全修复：aria2 输入文件与 TXT 导出剥离文件名中的换行等控制字符，防止选项注入/伪造行；异常文件名（如 `..`）给默认名 `download` 兜底
+- 隐私修复：控制台日志全部收敛到调试开关后，默认不再打印文件 fid、文件名与 API 返回（含直链），截图反馈不易泄漏
+- 稳定性修复：站内跳转后不再重复注入样式/绑定快捷键，解析加防重入锁，Ctrl+D 不再重复触发；搜索框/重命名等输入框聚焦时 Ctrl+D 不再劫持
+- 补齐 LICENSE 文件（MIT，与 README 徽章对应）；README 补充 RPC 地址与导出文件含 Cookie 的安全提醒，aria2 启动示例写明 `--rpc-listen-all=false`
 
 ### v1.2.0
 - 新增 Aria2/AriaNg RPC 一键推送：设置页配置 RPC 地址/密钥/下载目录/分片，单文件或整批推送，自动带文件名、UA、Cookie、Referer，连接失败/密钥错误有明确提示
