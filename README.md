@@ -1,3 +1,5 @@
+**[中文](README.md) | [English](README.en.md)**
+
 <div align="center">
 
 ![威软夸克助手](assets/banner.webp)
